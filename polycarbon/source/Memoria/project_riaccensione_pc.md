@@ -1,0 +1,33 @@
+---
+name: riaccensione-pc-a-distanza
+description: "Obiettivo 12 dic 2026 - accendere/spegnere il PC `marco` a comando (anche da fuori) e far ripartire Claude; stato rete (Opal GL.iNet a 192.168.1.179), prove fatte, piano"
+metadata:
+  node_type: memory
+  type: project
+  originSessionId: 369ff14e-2756-4485-a7b3-6d2d1de80527
+  modified: 2026-12-12T18:58:57.205Z
+---
+
+Marco vuole poter accendere e spegnere il PC `marco` quando vuole (non a orari: "niente sveglie a tempo") e che Claude torni a lavorare. Mi ha chiesto di non fermarmi finche' non c'e' una soluzione. Nessuna funzione ufficiale di Claude lo fa: serve un Wake-on-LAN inviato da un dispositivo sempre acceso.
+
+Fatti verificati (12 dic 2026):
+- PC: Realtek "Ethernet 2", MAC A0-48-1C-98-E9-23, IP 192.168.1.216, gateway FASTGate 192.168.1.254 (c'e' anche un "TIM Modem" a 192.168.1.1). Windows e' a posto: Magic Packet e Shutdown WoL abilitati, Avvio rapido disattivato, scheda armata (`powercfg -devicequery wake_armed`), sospensione S3 disponibile.
+- Prova ~19:29: app Android "Wake On Lan" (dispositivo "PC FISSO SECONDARIO", broadcast 192.168.1.255, porta 9) col PC in sospensione: non si e' svegliato (risveglio solo da pulsante). Causa NON accertata: BIOS (HP Pavilion p6-2065ru, scheda Foxconn 2ABF, AMI 2013, WoL da S3/S5 incerto) oppure pacchetto mai arrivato in LAN (sul telefono c'e' l'icona chiave = VPN attiva; solo ipotesi).
+- "NAS Opal" = router GL.iNet Opal (SFT1200, OpenWrt 18.06 modificato) con disco USB. Il telefono lo apre via SFTP root a 192.168.8.1 (LAN dell'Opal); "NAS Opal 4g" a 10.0.0.1 (probabile WireGuard). Il PC non raggiunge 192.168.8.1 ne' 10.0.0.1.
+- Lato WAN l'Opal e' sulla rete del PC: 192.168.1.179, MAC 94:83:C4:83:A8:E1 (prefisso GL.iNet). Il suo firewall scarta tutto dal PC (22/80/443/8080 senza risposta, niente ping).
+- opkg sull'Opal: segnalazioni che non si collega; etherwake non confermato per l'Opal. Piano B senza pacchetti: Lua con nixio (broadcast UDP) oppure busybox nc + ARP statico.
+
+DECISIONE (12 dic, sera): Marco ha scartato Alexa/RemoteRelay perche' ha DUE PC (il gratuito ne ammette 1) -> si prosegue con l'OPAL (il piano sotto, "Piano B", e' ora quello attuale). Info Alexa tenute per un eventuale ripensamento: Marco accende l'altro PC (primario) dicendo ad Alexa; skill "Wake on LAN" ora chiamata RemoteRelay (getremoterelay.com). Ad accendere e' l'Echo di casa (Wake-on-LAN Controller di Alexa), per accendere NON serve nessuna app sul PC: l'app desktop RemoteRelay serve solo per spegnere/sospendere (piano Pro). Piano gratuito = 1 PC; Pro 12 euro/anno fino a 5 PC; il gratuito ha una prova Pro di 2 ore. Dispositivo Amazon (Echo) a 192.168.1.178 (MAC 48:78:5E:36:6C:75), stessa rete del PC. Prossimo passo: Marco aggiunge questo PC su RemoteRelay (nome corto + MAC A0-48-1C-98-E9-23) e fa "cerca dispositivi" in Alexa; poi, con OK, metto il PC in sospensione e lui dice "Alexa, accendi <nome>". Se l'Echo non lo sveglia = limite BIOS/scheda -> rele' sul tasto power. Spegnere = sospendere (la sessione riparte da sola al risveglio).
+
+Piano ATTUALE (Opal; terminale: ogni run_in_terminal apre un tab nuovo = password da digitare a ogni comando ssh, quindi pochi comandi lunghi): Marco attiva "SSH Remote Access" dal lato WAN sull'Opal (Security > Admin Access, o menu Firewall nelle versioni vecchie) -> terminale dal PC verso 192.168.1.179 con la password digitata da lui -> l'Opal manda il magic packet dall'interfaccia WAN -> prova col PC in sospensione. Se non si sveglia nemmeno cosi' = BIOS (LED della porta di rete a PC dormiente, foto BIOS) oppure rele' sul tasto power (ESP32PCRemote / raspiwol). Poi pulsante sul telefono via WireGuard (URL CGI o LuCI WoL). Spegnere/sospendere lo faccio io; dopo la sospensione di prova la sessione e' ripartita da sola.
+
+**Why:** e' la richiesta esplicita e ripetuta di Marco; senza un dispositivo di appoggio il PC dormiente non puo' essere svegliato da Claude.
+**How to apply:** non scrivere mai la password dell'Opal (la digita lui); chiedere OK prima di cambiare il router o creare chiavi SSH; a fine lavoro ricordargli di rispegnere l'SSH dal lato WAN.
+
+**13 dic:** (1) Windows messo primo nell'ordine UEFI con `bcdedit /set {fwbootmgr} displayorder {bootmgr} /addfirst` (Ubuntu {da32b51c-2e11-11f1-b76d-806e6f6e6963} era primo; per tornare indietro: stesso comando con quell'id). Marco non ha password Windows (utente marco, PasswordRequired=False), quindi l'accesso e' gia' automatico. (2) Remote Control per le nuove sessioni gia' ON (connect_new_sessions_to_remote_control). Mancano: app Claude all'avvio (non e' in Run) e riapertura della sessione da sola; (3) risveglio dalla rete da S3/S5: pacchetti magici da telefono arrivano alla scheda (pktmon, 12 pacchetti, MAC giusto) ma il PC non si sveglia -> BIOS/scheda. Marco ha interrotto due modifiche con UAC (impostazioni scheda di rete): non fatte.
+
+**13 dic (dopo riavvio di prova):** Windows parte da solo (ok). L'app Claude parte al login ma senza finestra e senza riaprire la sessione; il Remote Control andava acceso a mano. Soluzione tentata: voce Run `ClaudeRemoteControl` (HKCU) che lancia nascosto `claude remote-control --name PolyCarbon` nella cartella progetto (log in %TEMP%\claude_rc.log). Se l'app serve gia' la cartella il CLI esce con "already served by the Claude app": Marco non deve accendere il Remote a mano nell'app dopo il boot. Da verificare con un secondo riavvio (gira davvero senza terminale?). Per toglierla: Remove-ItemProperty HKCU Run ClaudeRemoteControl.
+
+**13 dic sera:** il comando `claude remote-control` non va (l'app tiene la cartella) e la voce Run e' stata TOLTA. Soluzione scelta da Marco: script AutoHotkey v2 `C:\Users\marco\Documents\ClaudeAuto\ClaudeRemoteAuto.ahk` (collegamento ClaudeRemoteAuto.lnk in Startup): dopo 45 s apre Claude (shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude), sposta la finestra a 212,72 1475x800, clicca "Progetto polycarbon" (328,396) e accende il flag Remote Control (1648,332) se non e' blu; log nella stessa cartella. Non posso comandare la finestra di Claude con computer-use (vietato): provo solo gli script. Dopo riavvio l'app si apre sulla pagina Progetti: serve il clic sul progetto prima del flag (aggiunto, provato a mano: ok). Da verificare con riavvio vero.
+
+**13 dic, CHIUSO (14:50):** funziona tutto. Marco ha sistemato il BIOS (guidato da un'altra chat) e il PC si accende dal telefono (app Wake On Lan, anche da spento); parte Windows da solo, lo script AutoHotkey accende il Remote Control. Non riaprire questo discorso se non lo chiede lui. Resta solo: l'Opal serve solo se vuole accendere da FUORI casa (non richiesto per ora). Se l'avvio automatico smette di funzionare: log in Documents\ClaudeAuto\ClaudeRemoteAuto.log.
