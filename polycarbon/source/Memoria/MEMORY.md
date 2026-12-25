@@ -1,0 +1,13 @@
+- [Builda = Standalone+VST3+manuale su Drive](feedback_build_drive.md) — regola di consegna su G:\Il mio Drive
+- [Commit a ogni consegna](feedback_commit_ogni_consegna.md) — per tornare indietro con git, non riscrivendo
+- [Due PC: sviluppo e suono](project_due_pc.md) — io lavoro su Win10 `marco`; lui suona su altro PC `madca` via Drive
+- [Git, GitHub e refactor a pagine](project_git_pagine.md) — repo privato, ramo pagine, specifica
+- [Da fare: esempio Shift+portamento](project_da_fare_shift_portamento.md) — promesso a Marco, non ora, dopo i test
+- [Mascherina pannello MS-20ic](project_mascherina.md) — fori/rettangoli + etichette colorate (ETICHETTE_1-4) in Mascherina/; aspetta misure e foto adesivi jack (solo PNG)
+- [Ableton riferimento, PolyCarbon fermo](project_ableton_riferimento.md) — 10 dic: lasciare i bug com'e'; 11 dic: tentativo su madca fallito col MIDI, si prosegue col set Live 11 su `marco`
+- [Niente modifiche senza OK](feedback_non_modificare_senza_ok.md) — domanda/descrizione = solo risposta, modificare solo dopo "ok"
+- [Fai tu tutto, parole semplici](feedback_fai_tu_tutto.md) — Marco non e' tecnico: io eseguo, a lui un passo alla volta e screenshot
+- [Riaccendere il PC a distanza](project_riaccensione_pc.md) — CHIUSO 13 dic: WoL dal telefono + avvio Windows + Remote Control via script AHK funzionano
+- [Pagina SERUM / Ableton](project_serum_ableton.md) — m214 fatta, tempo 2 (preset, CC, rack) da fare; VST3 mai su marco
+- [Main e continuita'](project_main_e_continuita.md) — regole 13 dic: LIVE LOOP/SEQ/FREE, gesti vietati con 5 lampi, basso LIBERO; da fare: basso legato alle main
+- [Il jack RING si chiama BASS](feedback_jack_ring_si_chiama_bass.md) — dal 13 dic parlare di BASS, non RING

@@ -1,0 +1,374 @@
+// lss_engine — Live Sample Swapper · motore audio sample-accurate (gen~)
+//
+// in1/in2 = segnale dry (L/R) · in3 = plugphasor~ (oggetto Max per Live
+//           dedicato: segnale di fase del beat, 0..1, sample-accurate,
+//           generato direttamente dall'host - zero signal se il trasporto
+//           e' fermo). Tentativi precedenti (phasor~ @lock con ticks o
+//           notevalue, plugsync~, un contatore libero riallineato da polling
+//           o da observer LiveAPI) sono tutti falliti perche' dipendevano da
+//           un meccanismo a messaggi (troppo raro o dal thread sbagliato)
+//           per l'avanzamento sample-per-sample: qui invece l'avanzamento
+//           e' il segnale stesso, nessun messaggio necessario. Si contano i
+//           giri di fase (wrap) per ottenere il beat assoluto; l'ancora (a
+//           quale beat intero siamo) arriva da songtime (LiveAPI, via
+//           observer in lss.js - lento/saltuario) ma solo per correggere un
+//           disaccordo grande (salto vero: play/loop/locate), mai per
+//           l'avanzamento normale.
+// out1/out2 = wet (candidato) · out3 = inviluppo detector (meter) · out4 = impulso trigger
+// out5 = guadagno di Match Vol (lineare) · Gain e' un trim applicato dopo il match
+// out6 = posizione (ms nel file sorgente) della voce piu' recente, -1 se nessuna attiva:
+//        per disegnare la lineetta di riproduzione sulla waveform (come Simpler)
+//
+// Trigger e playback vivono nello stesso campione: nessun salto scheduler,
+// nessun ritardo di vettore. Il candidato parte esattamente dove parte la clip.
+//
+// mode 0 = CLIPS  : posizioni delle clip in arrangement (buffer hits mono interleaved: beat, durata ms, semitoni, ...)
+//                   i semitoni = transpose della clip originale + Key Follow
+// mode 1 = FOLLOW : rileva l'ATTACCO (onset) confrontando un inviluppo veloce con uno piu'
+//                   lento, non il livello assoluto: riconosce colpi ravvicinati (16esimi, 32esimi)
+//                   anche sopra un suono sostenuto che non ha il tempo di scendere tra un colpo e l'altro
+
+Buffer bufA("lssA");
+Buffer bufB("lssB");
+Buffer hits("lssHits");
+Data vs(4, 12);
+
+Param mode(0);
+Param thresh(0.1);
+Param hyst(0.5);
+Param hold(60);
+Param release(60);
+Param songtime(0);
+Param playing(0);
+Param nhits(0);
+Param hitsid(0);
+Param tempo(120);
+Param active(0);
+Param ready(0);
+Param killid(0);
+Param audid(0);
+Param pstart(0);
+Param ppitch(1);
+Param psrca(44100);
+Param psrcb(44100);
+Param plen(-1);
+Param pfi(0.5);
+Param pfo(0);
+Param pgain(1);
+Param match(0);
+Param automatch(0);
+
+History fastenv(0);
+History slowenv(0);
+History holdc(0);
+History relarmed(1);
+History lastkill(0);
+History lastaud(0);
+History lasthits(0);
+History prevbeat(-1);
+History nexthit(0);
+History beatint(0);
+History prevphase(-1);
+History lastsong(-1);
+History since(0);
+History leadslot(-1);
+History rmsd(0);
+History rmsw(0);
+History autog(1);
+
+sr = samplerate;
+trig = 0;
+triglen = -1;
+trigsemi = 0;
+rel = 0;
+
+// ---------------------------------------------------------------- FOLLOW (onset detector)
+// fast ~2 ms: segue l'attacco quasi subito. slow ~120 ms: riferimento "di fondo",
+// derivato dal segnale grezzo x (non da fast), cosi' non sale insieme all'attacco
+// stesso. Un nuovo colpo fa salire fast ben sopra slow anche in legato, senza
+// silenzio tra le note (es. accordi in sedicesimi): e' questo salto, non il
+// livello assoluto, a far scattare il trigger. Dopo ogni trigger "slow" viene
+// riallineato a x, cosi' la stessa nota non ritriggera finche' non arriva
+// davvero un nuovo colpo. Hold resta l'intervallo minimo tra due colpi.
+x = abs((in1 + in2) * 0.5);
+fa = exp(-1 / (2 * sr * 0.001));
+sa = exp(-1 / (120 * sr * 0.001));
+fast = x > fastenv ? x : fastenv * fa;
+slow = x > slowenv ? slowenv + (x - slowenv) * (1 - sa) : slowenv * sa;
+fastenv = fast;
+ef = fast;
+hc = max(holdc - 1, 0);
+ra = relarmed;
+if (mode > 0.5 && mode < 1.5) {
+    if (hc <= 0 && fast > thresh && fast > slow * 1.3 + 0.01) {
+        trig = 1;
+        hc = max(hold, 5) * sr * 0.001;
+        slow = x * 0.9;
+        ra = 0;                   // nuovo colpo: non ancora rilasciato
+    } else if (fast > thresh) {
+        ra = 0;                   // suono chiaramente presente: non ancora rilasciato
+    } else if (ra < 0.5 && fast < thresh * hyst) {
+        rel = 1;
+        ra = 1;                   // rilascio rilevato una volta sola, finche' il suono non torna
+    }
+}
+slowenv = slow;
+relarmed = ra;
+holdc = hc;
+
+// ---------------------------------------------------------------- CLIPS
+// fase di plugphasor~ (0..1 per beat) + conteggio dei wrap = beat assoluto,
+// sample-accurate e continuo per costruzione (il segnale stesso e' gia'
+// agganciato all'host, non serve "proiettare in avanti" la progressione
+// normale come nei tentativi precedenti). songtime resta solo l'ancora per
+// sapere A QUALE beat intero siamo, corretta solo su un disaccordo grande.
+ph = in3;
+pp = prevphase;
+bi = beatint;
+if (pp >= 0 && ph < pp - 0.5) {
+    bi = bi + 1;   // la fase e' tornata vicino a 0: e' iniziato un nuovo beat
+}
+prevphase = ph;
+// il trasporto "gira" se la fase di plugphasor~ si muove: non ci si fida del Param playing
+// (l'observer is_playing puo' non aver mai scattato, e con inc=0 expected restava
+// fermo -> il beat veniva riancorato di continuo vicino a songtime: solo le prime hit)
+inc = ph != pp ? tempo / 60 / sr : 0;
+fresh = 0;
+if (songtime != lastsong) {
+    lastsong = songtime;
+    since = 0;
+    fresh = 1;
+} else {
+    since = since + 1;
+}
+expected = songtime + since * inc;
+// riancora il beat intero SOLO nel campione in cui arriva un songtime nuovo: tra un
+// aggiornamento e l'altro l'avanzamento viene solo dalla fase di plugphasor~
+if (fresh > 0.5 && abs((bi + ph) - expected) > 0.25) {
+    bi = round(expected - ph);
+}
+beatint = bi;
+beat = bi + ph;
+pb = prevbeat;
+k = nexthit;
+n = nhits;
+// difesa: se il buffer "hits" non e' (ancora) legato/dimensionato come ci si
+// aspetta - nome non risolto, dim() non aggiornato dopo un resize - non si
+// puo' fidare di nhits: si usano solo le terne che il buffer contiene davvero.
+nd = floor(dim(hits) / 3);
+if (nd < n) {
+    n = nd;
+}
+if (hitsid != lasthits) {
+    lasthits = hitsid;
+    pb = -1;
+}
+if (mode < 0.5 && n > 0) {
+    d = beat - pb;
+    if (pb < 0 || d < 0 || d > 0.25) {
+        // salto (play, loop, locate): un riallineamento vero arriva sempre con un
+        // minimo di ritardo (almeno un ciclo di polling), quindi "beat" puo'
+        // essere gia' leggermente oltre la prima hit del nuovo giro. Saltarla
+        // come "gia' passata" la perderebbe del tutto: invece si recupera (un
+        // po' in ritardo mai non muta) l'ultima hit raggiunta o superata.
+        // Difesa: una hit con k>0 che legge esattamente 0 non e' una vera
+        // posizione (le hit sono ordinate in modo crescente) ma un buffer
+        // vuoto/non letto - altrimenti il while le consumerebbe TUTTE nello
+        // stesso campione (un solo trigger) e poi niente fino al prossimo salto.
+        k = 0;
+        kk = -1;
+        while (k < n && (k == 0 || peek(hits, k * 3, 0) > 0) && peek(hits, k * 3, 0) <= beat) {
+            kk = k;
+            k += 1;
+        }
+        if (kk >= 0) {
+            trig = 1;
+            triglen = peek(hits, kk * 3 + 1, 0);
+            trigsemi = peek(hits, kk * 3 + 2, 0);
+        }
+    } else if (d > 0) {
+        while (k < n && (k == 0 || peek(hits, k * 3, 0) > 0) && peek(hits, k * 3, 0) <= beat) {
+            trig = 1;
+            triglen = peek(hits, k * 3 + 1, 0);
+            trigsemi = peek(hits, k * 3 + 2, 0);
+            k += 1;
+        }
+    }
+}
+prevbeat = beat;
+nexthit = k;
+
+// ---------------------------------------------------------------- audition
+if (audid != lastaud) {
+    lastaud = audid;
+    trig = 1;
+    triglen = -1;
+    trigsemi = 0;
+}
+if (ready < 0.5) {
+    trig = 0;
+}
+
+// ---------------------------------------------------------------- kill (cambio sample)
+kstep = 1 / (0.003 * sr);
+if (killid != lastkill) {
+    lastkill = killid;
+    for (i = 0; i < 4; i += 1) {
+        poke(vs, 1, i, 10);
+    }
+}
+
+// ---------------------------------------------------------------- release (MATCH in FOLLOW)
+if (rel > 0.5 && match > 0.5) {
+    for (i = 0; i < 4; i += 1) {
+        if (peek(vs, i, 0) > 0.5) {
+            tt = peek(vs, i, 1);
+            ll = peek(vs, i, 5);
+            ff = max(peek(vs, i, 7), max(release, 2) * 0.001 * sr);   // Release: dissolvenza dopo la fine della nota originale
+            poke(vs, min(ll, tt + ff), i, 5);
+            poke(vs, ff, i, 7);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- nuova voce
+if (trig > 0.5) {
+    slot = -1;
+    oldest = 0;
+    oldage = -1;
+    for (i = 0; i < 4; i += 1) {
+        von = peek(vs, i, 0);
+        if (von < 0.5 && slot < 0) {
+            slot = i;
+        }
+        vage = peek(vs, i, 11);
+        if (von > 0.5 && vage > oldage) {
+            oldage = vage;
+            oldest = i;
+        }
+        // la nuova hit sostituisce la precedente (come nella traccia originale)
+        if (von > 0.5) {
+            poke(vs, 1, i, 10);
+        }
+    }
+    if (slot < 0) {
+        slot = oldest;
+    }
+    bsel = active > 0.5 ? 1 : 0;
+    srcsr = bsel > 0.5 ? psrcb : psrca;
+    frames = bsel > 0.5 ? dim(bufB) : dim(bufA);
+    vr = ppitch * pow(2, trigsemi / 12) * srcsr / sr;
+    st = pstart * srcsr * 0.001;
+    full = max(1, (frames - 1 - st) / vr);
+    vl = full;
+    if (match > 0.5 && triglen > 0) {
+        vl = min(full, triglen * sr * 0.001);
+    } else if (plen > 0) {
+        vl = min(full, plen * sr * 0.001);
+    }
+    vfi = min(max(pfi * sr * 0.001, 1), vl);
+    vfo = min(max(pfo * sr * 0.001, 0), vl - vfi);
+    poke(vs, 1, slot, 0);
+    poke(vs, 0, slot, 1);
+    poke(vs, bsel, slot, 2);
+    poke(vs, st, slot, 3);
+    poke(vs, vr, slot, 4);
+    poke(vs, vl, slot, 5);
+    poke(vs, vfi, slot, 6);
+    poke(vs, vfo, slot, 7);
+    poke(vs, pgain, slot, 8);
+    poke(vs, 1, slot, 9);
+    poke(vs, 0, slot, 10);
+    poke(vs, 0, slot, 11);
+    leadslot = slot;
+}
+
+// ---------------------------------------------------------------- render voci
+wl = 0;
+wr = 0;
+leadpos = -1;
+for (i = 0; i < 4; i += 1) {
+    if (peek(vs, i, 0) > 0.5) {
+        tt = peek(vs, i, 1);
+        vb = peek(vs, i, 2);
+        st = peek(vs, i, 3);
+        vr = peek(vs, i, 4);
+        vl = peek(vs, i, 5);
+        vfi = peek(vs, i, 6);
+        vfo = peek(vs, i, 7);
+        vg = peek(vs, i, 8);
+        kg = peek(vs, i, 9);
+        kl = peek(vs, i, 10);
+        pos = st + tt * vr;
+        srcsr2 = vb < 0.5 ? psrca : psrcb;
+        if (i == leadslot) {
+            leadpos = pos / max(srcsr2, 1) * 1000;
+        }
+        sl = 0;
+        sr2 = 0;
+        nf = 0;
+        if (vb < 0.5) {
+            nf = dim(bufA);
+            sl = peek(bufA, pos, 0, interp="linear");
+            sr2 = channels(bufA) > 1 ? peek(bufA, pos, 1, interp="linear") : sl;
+        } else {
+            nf = dim(bufB);
+            sl = peek(bufB, pos, 0, interp="linear");
+            sr2 = channels(bufB) > 1 ? peek(bufB, pos, 1, interp="linear") : sl;
+        }
+        amp = 1;
+        if (tt < vfi) {
+            amp = tt / vfi;
+        }
+        remain = vl - tt;
+        if (vfo > 0 && remain < vfo) {
+            amp = amp * max(remain, 0) / vfo;
+        }
+        if (kl > 0.5) {
+            kg = kg - kstep;
+            poke(vs, kg, i, 9);
+        }
+        g = amp * max(kg, 0);
+        wl += sl * g;
+        wr += sr2 * g;
+        if (tt >= vl || kg <= 0 || pos >= nf - 1) {
+            poke(vs, 0, i, 0);
+        } else {
+            poke(vs, tt + 1, i, 1);
+            poke(vs, peek(vs, i, 11) + 1, i, 11);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Match Vol
+// RMS "mentre suona" (gate a -60 dB) dell'originale e del candidato grezzo;
+// il guadagno insegue il rapporto in ~1 s ed e' limitato a ±24 dB.
+ra = exp(-1 / (0.4 * sr));
+pd = (in1 * in1 + in2 * in2) * 0.5;
+pw = (wl * wl + wr * wr) * 0.5;
+md = rmsd;
+mw = rmsw;
+if (pd > 0.000001) {
+    md = md * ra + pd * (1 - ra);
+}
+if (pw > 0.000001) {
+    mw = mw * ra + pw * (1 - ra);
+}
+rmsd = md;
+rmsw = mw;
+ag = autog;
+if (automatch > 0.5 && md > 0.000001 && mw > 0.000001) {
+    tgt = min(max(sqrt(md / mw), 0.063), 15.85);
+    ag = ag + (tgt - ag) * (1 - exp(-1 / (0.5 * sr)));
+} else if (automatch < 0.5) {
+    ag = 1;
+}
+autog = ag;
+
+out1 = wl * ag * pgain;
+out2 = wr * ag * pgain;
+out3 = ef;
+out4 = trig;
+out5 = ag;
+out6 = leadpos;
+out7 = dim(hits) + peek(hits, 3, 0) / 1000;   // DIAGNOSTICA TEMPORANEA: dim del buffer hits + 2a hit/1000, mostrati nello status da lss.js (dbg)
